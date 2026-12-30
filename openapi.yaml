@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AlphAI REST API
-  version: "1.61.0"
+  version: "1.73.1"
   description: |
     Public REST API for AlphAI's relevance-scored, ticker-linked financial news.
     All endpoints accept `Authorization: Bearer ak_live_…` (issued from your
@@ -66,10 +66,16 @@ info:
     and an `error_description` for expired, revoked or reused credentials;
     restart authorization instead of retrying the same credential. A backing-store
     outage returns 503 with Retry-After; retry later without treating it as revocation.
+    A token request with a missing or empty `grant_type` returns HTTP 400 with
+    `error: invalid_request`. Send `grant_type=authorization_code` to exchange a
+    code or `grant_type=refresh_token` to refresh a connection.
 
     News-archive depth is tiered: Free keys can page the feeds back 30 days,
     Basic 90 days, Pro 180 days. Paging past your horizon returns `403`
     with an `extra.reason` of `archive_horizon` (see the ArchiveGated response).
+    The horizon counts whole days: the oldest day of the window is served from
+    its midnight in any time zone from UTC-12 to UTC+14, so a `from_date` at
+    local midnight of that day is inside the window.
     Coverage note: our collectors expanded in June 2026, so archive months
     before 2026-06 hold fewer articles per day than the current feed.
 
@@ -105,8 +111,9 @@ info:
     `/api/stories/top/` ranks the last 48 hours, `/api/stories/` pages them
     newest-first, `/api/stories/{story_id}/` is one story with its summary
     and `/api/stories/{story_id}/materials/` lists every article behind it.
-    The `story_id` on every article row (the feeds, search, trending, and the
-    MCP tools) is the same key: an article's `story_id` opens its story.
+    The `story_id` on every article row (the feeds, search, trending,
+    `/api/news/{uid}/`, the watchlist brief, webhook deliveries and the MCP
+    tools) is the same key: an article's `story_id` opens its story.
     Summaries are AI-generated financial information for research, not
     investment advice.
 
@@ -140,6 +147,11 @@ info:
     belong to the MCP server rather than to this API — free-text
     `q`/`query`/`search`, and `min_actionability` — say so instead of failing
     silently.
+
+    The separate ChatGPT MCP tool `search` accepts an event query, a ticker for
+    recent coverage, a ticker or company name followed by event words to search
+    that company's coverage, or a request such as `insider purchases` for
+    Form 4 transactions. Pass a result id to the MCP tool `fetch` to open its source.
 
     See https://alphai.io/developers for the score and sentiment legend, and
     https://alphai.io/pricing for tier limits.
@@ -265,13 +277,20 @@ paths:
             Filter to articles that mention this ticker. US equities use the
             bare symbol (`NVDA`); cryptocurrencies use the `<SYM>-USD` form
             (`BTC-USD`), and a bare crypto name resolves to it (`DOGE` matches
-            `DOGE-USD`); foreign listings use the Yahoo suffix (`VOD.L`). A
+            `DOGE-USD`); foreign listings use the Yahoo suffix (`VOD.L`). Share
+            classes are listed with a dash (`BRK-B`); `BRK.B` is read as `BRK-B`
+            here and on the other endpoints that read by ticker. A
             delisted symbol returns its news history. A renamed company's
             current ticker also matches articles tagged with its former
             ticker, and any share class of an issuer matches articles tagged
             with its other listed classes (`GOOGL` includes rows tagged
             `GOOG`); article tags stay as published. `ticker` is accepted as
-            an alias.
+            an alias. For company news, `SAP.DE` also matches `SAP` (NYSE ADR)
+            and `ASML.AS` also matches `ASML` (Nasdaq registered ordinary share).
+            These links work in one direction. Check `symbol_note` and each
+            article's `listing_matches`. Analyst targets, dividends and splits
+            can apply to a particular listing. Full-text search, saved lists
+            and alerts keep their existing ticker scope.
           schema: { type: string, example: "NVDA" }
         - in: query
           name: category
@@ -299,6 +318,9 @@ paths:
           description: >-
             Relevance floor, `1`-`10`. The default `4` leaves out low-relevance
             articles; `1`-`3` includes them, `7` and up keeps the strongest.
+            Small companies often get only a few articles a week at `4` or
+            above. When you follow one with `symbol`, `3` adds recaps and
+            opinion pieces about it; `1`-`2` is mostly boilerplate.
           schema: { type: integer, minimum: 1, maximum: 10, default: 4 }
         - in: query
           name: page_size
@@ -325,9 +347,9 @@ paths:
             apply to the story's representative root, so a story whose root does
             not match the filter is omitted entirely. The root is the best
             copy the enricher has seen: a later copy that outscores a weak root
-            (one below 7) takes the root over, so a story's `story_id` and its
-            place in the feed can move once to that copy; a root at 7 or above
-            is never replaced. An 8-K that carries a press release as its
+            (one below 7) takes the root over, so a story's place in the feed
+            can move once to that copy, while its `story_id` stays the uid of the
+            story's first root; a root at 7 or above is never replaced. An 8-K that carries a press release as its
             exhibit is a member of that release's story (same issuer, the
             release's headline inside the filing, within 3 hours) when the
             release itself scores at or above the feed floor, so with
@@ -405,9 +427,16 @@ paths:
             `source_type=sec_form8k`; `item` next to any other `source_type`
             returns 400 (only 8-Ks have item codes). The category filter
             already covers the two headline items (`2.02` → `earnings`, `2.01`
-            → `mergers_acquisitions`); `item` is for everything else. A filing
-            SEC served no document for has an empty item list and never
-            matches. Every matched row carries the `filing` block.
+            → `mergers_acquisitions`); `item` is for everything else, e.g.
+            `1.03` (bankruptcy), `1.05` (material cybersecurity incident),
+            `3.01` (exchange deficiency notice, delisting or transfer),
+            `4.02` (earlier financial statements can no longer be relied on).
+            The feed collects `1.01`, `1.02`, `1.03`, `1.05`, `2.01`, `2.02`,
+            `2.03`, `3.01`, `3.02`, `4.02`, `5.02`, `5.07`, `7.01` and
+            `8.01`. Any other code returns an empty page: those filings are
+            not collected, so it does not mean that none were made.
+            Amendments (8-K/A) are not collected either. Every matched row
+            carries the `filing` block.
           schema: { type: string, pattern: "^\\d\\.\\d{2}$", example: "5.02" }
         - in: query
           name: event_type
@@ -481,7 +510,9 @@ paths:
         excludes (`apple -iphone`); `OR` separates alternatives
         (`nvidia OR amd`). Words in a non-Latin script are ignored. Matching
         tolerates one typo from five letters (`prices` reaches `price`) and a
-        prefix on the last word; there is no stemming.
+        prefix on the last word, except in a query that is a single word of up
+        to four characters, which matches that word only (`BOE` does not reach
+        `Boeing`, nor `ETF` "ETFs"); there is no stemming.
 
         **Modes** (`query.mode`). `strict`: every word matched. `broadened`:
         the strict pass found fewer than 5 rows and the query has three or
@@ -500,6 +531,18 @@ paths:
         counts them, capped at 200) and paged with an opaque `cursor` that is
         bound to the query that issued it. Responses are private and never
         shared-cached.
+
+        **Polling with keywords.** Date filters use `time_published`. Articles
+        can become searchable minutes or hours later. Set `from_date` earlier
+        than the previous `to_date` and deduplicate by `original.uid` (by
+        `story_id` with `collapse=story`). A fixed overlap can still miss late
+        arrivals. Start each window without a cursor and follow `next_cursor`
+        until null. If `matched` reaches 200, split the window to check for
+        more results. Each page counts against your quota.
+
+        For arrival order, poll `/api/news/?sort=ingested` with a saved cursor
+        and match keywords locally. This mode accepts neither `q` nor date
+        windows. See [Polling for new articles](https://alphai.io/developers#polling).
 
         **Failure.** When the search service does not answer in time the
         endpoint returns 503 with `extra.reason = "search_unavailable"`. The
@@ -546,7 +589,8 @@ paths:
           description: >-
             8-K item code, e.g. `5.02`: only 8-K filings carrying that item
             (any item of the filing). Implies `source_type=sec_form8k`; next
-            to any other `source_type` it returns 400.
+            to any other `source_type` it returns 400. The collected codes are
+            listed under `item` on `/api/news/`.
           schema: { type: string, pattern: "^\\d\\.\\d{2}$", example: "5.02" }
         - in: query
           name: min_relevance
@@ -606,14 +650,15 @@ paths:
       description: >-
         Top stories from the trailing 48h: `relevance_score >= 8`, ranked by
         relevance score decayed by article age, so a fresh story outranks an
-        equally-scored stale one. At most two stories per ticker. Fixed size
-        of 10, no pagination. Coverage of one story, syndicated reprints and
+        equally-scored stale one. At most two stories per ticker, and at most
+        two of the ten about companies listed only outside the US, unless there
+        is nothing else to show. Fixed size of 10, no pagination. Coverage of one story, syndicated reprints and
         independent write-ups of the same event alike, is collapsed to a
         single representative, and each item carries the `story_id`,
         `sources_count` and `sources` fields for the story it represents.
-        `story_id` is the story ROOT's uid — the stable story key shared with
-        `?collapse=story` and the MCP tools — while the item itself is the
-        story's strongest-ranked member, so `story_id` may differ from the
+        `story_id` is the stable story key (the uid of the story's first root
+        article) shared with `?collapse=story`, the watchlist brief and the MCP
+        tools, while the item itself is the story's strongest-ranked member, so `story_id` may differ from the
         item's own `original.uid`. Most stories are carried by a single
         outlet, so `sources_count` is usually 1; see its field description.
       responses:
@@ -1017,6 +1062,23 @@ paths:
             accepted as an alias.
           schema: { type: integer, minimum: 1, maximum: 50, default: 10 }
         - in: query
+          name: collapse
+          description: >-
+            `story` keeps one representative row per story (the story root)
+            and drops its reprints, with `story_id`, `sources_count` and
+            `sources` on each item. Same contract as `collapse` on
+            `/api/news/`. Filters apply to the root, so a story whose root is
+            outside the macro categories or below the relevance floor is
+            omitted; omit the parameter for every article. Only `story` is
+            accepted; any other value returns 400.
+          schema: { type: string, enum: [story] }
+        - in: query
+          name: collapse_stories
+          description: >-
+            Boolean alias: `true` is equivalent to `collapse=story`; `false`
+            leaves articles ungrouped. Send either spelling, not both (400).
+          schema: { type: boolean, default: false }
+        - in: query
           name: sort
           description: >-
             `published` (default) is the reverse-chronological feed.
@@ -1051,7 +1113,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/NewsPagination" }
-        "400": { description: Invalid cursor (opaque; reuse `next_cursor`), a cursor replayed into the other `sort` mode, a category outside the macro set, a `page_size` outside 1-50 or not permitted on this tier, a date window combined with `sort=ingested`, or `from_date` after `to_date`. }
+        "400": { description: Invalid cursor (opaque; reuse `next_cursor`), a cursor replayed into the other `sort` mode, a category outside the macro set, a `collapse` value other than `story` or both `collapse` spellings at once, a `page_size` outside 1-50 or not permitted on this tier, a date window combined with `sort=ingested`, or `from_date` after `to_date`. }
         "403": { $ref: "#/components/responses/ArchiveGated" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "429": { $ref: "#/components/responses/RateLimited" }
@@ -1224,6 +1286,11 @@ paths:
         remain separate even when they share a filing URL. Share classes and
         former ticker names are included. Unrecognized symbols are returned
         in `unknown_tickers`; bare crypto names are not guessed (use BTC-USD).
+        For news and filings, `SAP.DE` can also match `SAP` and `ASML.AS` can
+        also match `ASML`. A US match keeps its own ticker in `matched_tickers`
+        and `signals`. Use `listing_matches` to map it to your request. Asking for
+        both listings keeps both match reasons on one event. The additional
+        listing contributes no earnings date unless requested separately.
         Dates are confirmed only, on or after today's America/New_York date,
         excluding reports already matched to a published filing;
         absence means no confirmed date on file, not that no report is due.
@@ -1322,7 +1389,7 @@ paths:
       summary: Top stories (last 48h)
       description: |
         The strongest stories of the trailing 48 hours, ranked: a story's
-        `importance` plus a coverage bonus of `min(3, log2(publishers))`,
+        `importance` plus a coverage bonus of `min(5, log2(publishers))`,
         minus one point per 12 hours since its key facts last changed
         (`updated_at`). One slot per ticker and two per no-ticker macro
         category, so one event cannot fill the list. Only stories with a
@@ -1451,8 +1518,13 @@ paths:
         point into this list by `source_uid`. Keyset pagination with
         `cursor` / `next_cursor` as on `/api/stories/`; most stories fit one
         page. Only a current story (`status: found`) has materials: a merged
-        or not-a-story id is a 404 here — resolve it through
-        `/api/stories/{story_id}/` first.
+        or not-a-story id is a 404 here, and its `extra.reason` says which
+        (since 1.69.0; the values are the `status` of
+        `/api/stories/{story_id}/`). Every article row carries a `story_id`,
+        and most of them name a lone article, so calling this endpoint for
+        each feed row mostly returns 404. To skip those calls, read the feed
+        with `?collapse=story`: a row whose `sources_count` is 1 is a lone
+        article with no materials.
       parameters:
         - in: path
           name: story_id
@@ -1474,7 +1546,27 @@ paths:
               schema: { $ref: "#/components/schemas/StoryMaterials" }
         "400": { description: Invalid cursor, a `page_size` outside 1-50, or an unknown parameter. }
         "401": { $ref: "#/components/responses/Unauthorized" }
-        "404": { description: No current story with that id (merged and single-publisher ids included), or the Stories section is switched off. }
+        "404":
+          description: >-
+            No current story with that id. `extra.reason` says why:
+            `not_a_story` (the id is an article, `extra.article_uid`, open it
+            with `/api/news/{uid}/`; no story carries it right now, and one can
+            still form under this id later, so do not cache this answer),
+            `merged` (fetch the materials of `extra.redirect_to`) or
+            `not_found` (an unknown id). Without `extra.reason`, the Stories
+            section is switched off.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              examples:
+                not_a_story:
+                  value:
+                    message: "788e477c66f3849b is an article with no story behind it right now: /api/news/788e477c66f3849b/. A story can still form under this id later (see /api/stories/788e477c66f3849b/)."
+                    extra: { reason: not_a_story, article_uid: "788e477c66f3849b" }
+                merged:
+                  value:
+                    message: "Story 788e477c66f3849b was merged into 5d0c1e2fa9b34a71: fetch /api/stories/5d0c1e2fa9b34a71/materials/."
+                    extra: { reason: merged, redirect_to: "5d0c1e2fa9b34a71" }
         "429": { $ref: "#/components/responses/RateLimited" }
 
   /api/symbols/:
@@ -1596,9 +1688,15 @@ paths:
         A co-filed block counts once. Section 16 makes each reporting person
         file: when a fund holds the shares and affiliated people are deemed
         beneficial owners of the same position, one trade arrives as two or
-        three filings with identical shares and price. Counts, volumes and
-        the insider ranking carry such a block once, under the direct holder;
-        the beneficial owners' copies are left out (since 2026-11).
+        three filings. The second filing may repeat the first as one event
+        with identical shares and price, or group the same lots differently:
+        a manager reports two vehicles' sales as one indirect event, a trust
+        reports its holder's lot next to another. Counts, volumes and the
+        insider ranking carry each lot once. The direct holder's filing is
+        the one that counts, except where an indirect report carries the
+        holder's lot together with others: then the wider report counts and
+        the holder's own filing is left out (since 2026-11; lots are matched
+        line by line since 2026-12).
       parameters:
         - in: path
           name: ticker
@@ -1631,10 +1729,16 @@ paths:
         Every published AlphAI earnings read for the ticker, newest first, and
         the date of its next report when the source marks one as confirmed.
 
+        A published earnings release takes precedence over a second read of
+        the same quarter from slides or a transcript. Standalone reads and
+        shareholder letters remain eligible. A document date alone does not
+        establish that the issuer reported results.
+
         A read is written by an LLM from the company's own SEC filing — an 8-K
         item 2.02 for US filers, a 6-K earnings release for foreign private
         issuers — within minutes of it reaching EDGAR. Every number in it is
-        checked against the filing text before publication. A `key_metrics` or
+        checked against the filing text before publication (a guided figure in
+        `vs_prior_guidance` against the company's previous filing). A `key_metrics` or
         `segments` row holding a figure the filing does not print, or a
         `key_metrics` row whose value, prior period and printed change do not
         add up, is dropped, so a read can list fewer rows than the filing. If a
@@ -1746,6 +1850,8 @@ paths:
         `series_weekly` and `chart_events`. `unique_insiders` keeps counting
         every reporting owner. Filter `duplicate_of == null` to reproduce the
         aggregates from the table, or ignore the field to count every filing.
+        Equal code D payouts that leave two different directors with zero shares
+        count separately when one held directly and the other indirectly.
       parameters:
         - in: path
           name: ticker
@@ -1941,7 +2047,7 @@ paths:
       - name: ticker
         in: query
         required: false
-        description: One exact ticker, case-insensitive. No alias expansion. Mutually exclusive with tickers.
+        description: One exact ticker, case-insensitive. `BRK.B` is read as `BRK-B`; no other alias. Mutually exclusive with tickers.
         schema:
           default: ''
           maxLength: 32
@@ -2177,7 +2283,12 @@ components:
             extra:
               reason: delta_candidates_changed
     Unauthorized:
-      description: Missing or invalid API key.
+      description: |
+        Missing or invalid API key, or the account behind the key is suspended
+        for breaking the Terms of Service. A suspended account gets
+        `extra.code` = `account_blocked` and `extra.reason` (one of
+        `multi_account`, `quota_evasion`, `abuse`, `other`); `message` names the
+        Terms sections and how to appeal. Any other 401 has no `extra.code`.
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
@@ -3403,6 +3514,35 @@ components:
       - report_date
       title: BriefEarningsDateDTO
       type: object
+    ListingMatch:
+      type: object
+      required: [requested_ticker, matched_ticker, exchange, instrument]
+      properties:
+        requested_ticker:
+          type: string
+          description: The requested symbol in uppercase.
+          example: SAP.DE
+        matched_ticker:
+          type: string
+          description: The original tag that matched the request.
+          example: SAP
+        exchange:
+          type: string
+          description: Market of the matched security.
+          example: NYSE
+        instrument:
+          type: string
+          description: Type of the matched security.
+          example: ADR
+    ListingMatches:
+      type: array
+      minItems: 1
+      description: >-
+        Present only when an explicit local ticker matched a verified US tag.
+        Includes direct matches for the same pair when both tickers were
+        requested or both tags were present. In a brief the tags can come
+        from different articles grouped into one event.
+      items: { $ref: "#/components/schemas/ListingMatch" }
     BriefEventDTO:
       properties:
         uid:
@@ -3411,6 +3551,13 @@ components:
         story_id:
           title: Story Id
           type: string
+          description: >-
+            The story this event belongs to, the same key as `story_id` on every
+            news row (the feeds, search, `/api/news/{uid}/`, trending and the MCP
+            tools). Open it with `/api/stories/{story_id}/`. A Form 4 leg stays a
+            separate event and names the story it belongs to. Before 1.63.0 the
+            brief used the uid of the story's current root article, which did not
+            open a story whose root had changed.
         title:
           title: Title
           type: string
@@ -3438,6 +3585,7 @@ components:
             type: string
           title: Matched Tickers
           type: array
+        listing_matches: { $ref: "#/components/schemas/ListingMatches" }
         category:
           title: Category
           type: string
@@ -3565,7 +3713,8 @@ components:
         item 2.02, or Form 6-K for a foreign private issuer — half-year and
         full-year periods, IFRS and non-USD figures copied as reported),
         written by an LLM. Every figure is checked against the filing text
-        before storage. A `key_metrics` or `segments` row holding a figure the
+        before storage (the guided figures in `vs_prior_guidance` against the
+        company's previous filing). A `key_metrics` or `segments` row holding a figure the
         filing does not print, or a `key_metrics` row whose value, prior period
         and printed change do not add up, is dropped. If a figure elsewhere in
         the read still cannot be matched after a second attempt, the read is
@@ -3593,10 +3742,16 @@ components:
                 type: string
                 example: "$96.2 billion"
                 description: >-
-                  The figure exactly as the filing printed it — this is the
+                  The figure as the filing printed it — this is the
                   string that was verified against the document, so a table in
                   millions arrives as `$19,345` and a press-release line as
                   `$6.76 billion`. Use the three companions below to compute.
+                  Total revenue comes from the results table when the filing
+                  prints one exact figure for it: a headline's
+                  `$115.8 billion` arrives as `$115,844 million`, with the
+                  table's unit written out. Where the table leaves a doubt the
+                  headline's figure stays. Reads made before 2026-12-21 were
+                  not recomputed.
               basis: { type: string, enum: [GAAP, non-GAAP, other] }
               prior_year: { type: string, nullable: true }
               prior_quarter: { type: string, nullable: true }
@@ -3688,13 +3843,21 @@ components:
             other: { type: array, items: { type: string } }
         vs_prior_guidance:
           type: array
-          description: Reported figure vs the company's own prior outlook, when available.
+          description: >-
+            The company's own guidance from its previous earnings release, as
+            AlphAI read it, set against the figure this release reports for the
+            same metric and period. Filled when the previous outlook covered the
+            period this release reports (a quarter, or the full year in a
+            fourth-quarter or annual release); an annual outlook in a quarterly
+            release is not compared. `actual` is a value of this read's own
+            `key_metrics` or `segments`; `prior_guidance` was checked against the
+            previous filing when that read was published.
           items:
             type: object
             properties:
               metric: { type: string }
-              prior_guidance: { type: string }
-              actual: { type: string }
+              prior_guidance: { type: string, description: Guided figure or range, as the previous release printed it. }
+              actual: { type: string, description: "The reported figure, the same string as the `value` or `revenue` it was copied from." }
               verdict: { type: string, enum: [above, "in line", below, "n/a"] }
         capital_returns: { type: array, items: { type: string } }
         balance_sheet_cash_flow: { type: array, items: { type: string } }
@@ -3713,7 +3876,10 @@ components:
         missing_items:
           type: array
           items: { type: string }
-          description: What the filing did NOT state, named rather than guessed.
+          description: >-
+            What the filing did NOT state, named rather than guessed. When the
+            company's previous outlook was found but held nothing for this period,
+            one item says so.
         numbers_verified_from_document:
           type: boolean
           description: >-
@@ -3795,6 +3961,7 @@ components:
       properties:
         original: { $ref: "#/components/schemas/OriginalArticle" }
         enrichment: { $ref: "#/components/schemas/EnrichedArticle" }
+        listing_matches: { $ref: "#/components/schemas/ListingMatches" }
         search_match:
           allOf: [{ $ref: "#/components/schemas/SearchMatch" }]
           nullable: true
@@ -3886,7 +4053,7 @@ components:
         A story in a list (`/api/stories/top/`, `/api/stories/`): the
         summary's title and lead, the story's importance, breadth and timing.
       required:
-        [story_id, title, summary, importance, category, tickers, publishers, materials,
+        [story_id, title, summary, importance, category, tickers, main_tickers, publishers, materials,
          first_published_at, last_material_at, updated_at, summary_state]
       properties:
         story_id:
@@ -3922,7 +4089,24 @@ components:
         tickers:
           type: array
           items: { type: string }
-          description: Active tickers the story's articles are tagged with. Macro stories carry an empty list.
+          description: >-
+            Active tickers the story's articles are tagged with: `main_tickers`
+            first, then the rest alphabetically, 20 at most. When the articles
+            carry more, the cut never drops one the summary covers. A tag on one
+            article is enough for a ticker to be here. The order can change when the
+            summary is rewritten, so compare the list as a set and do not use
+            its first element as a key. Macro stories carry an empty list.
+        main_tickers:
+          type: array
+          items: { type: string }
+          description: >-
+            Those of `tickers` that the story's summary covers, in the summary's
+            order. Always the leading part of `tickers`; a `ticker_takes` entry
+            of `/api/stories/{story_id}/` whose ticker is not in `tickers` is
+            left out. Usually one or two, up to ten when a story lists
+            companies. Use it to show which companies the story is about, and
+            `tickers` to match a portfolio or watchlist. Empty in `preparing`
+            state and when the summary covers no ticker.
         publishers:
           type: integer
           description: Distinct publishers (source domains) covering the story — always 2 or more.
@@ -4110,7 +4294,7 @@ components:
         ranking_version:
           type: integer
           description: The ranking formula's version; a change to the formula increments it.
-          example: 1
+          example: 2
 
     StoryArticleRef:
       type: object
@@ -4158,10 +4342,11 @@ components:
           type: array
           items: { type: string }
           description: >-
-            Every item code the filing carries, in the filing's order
-            (`["5.02", "9.01"]`). `?item=` matches any of them. Empty for a
-            filing SEC served no document for (header-only).
-          example: ["5.02", "9.01"]
+            The item codes of the filing that the feed collects (listed under
+            `item` on `/api/news/`), in the filing's order. `?item=` matches
+            any of them. Codes outside that list, such as `9.01` (exhibits),
+            are left out.
+          example: ["5.02", "7.01"]
         primary_item:
           type: string
           nullable: true
@@ -4246,9 +4431,8 @@ components:
         document's text before it is published; a value that is not found
         there is withheld, and `verified` says whether that happened. A type
         settled by the 8-K item alone (`shareholder_vote` for item 5.07,
-        `bankruptcy` for 1.03, `restructuring` for 2.05, `listing_notice` for
-        3.01) has no facts. AI-generated from the document; check the filing
-        before acting on a number.
+        `bankruptcy` for 1.03) has no facts. AI-generated from the document;
+        check the filing before acting on a number.
       required: [type, facts, verified, also]
       properties:
         type: { $ref: "#/components/schemas/CorporateEventType" }
@@ -4265,20 +4449,21 @@ components:
         role:
           type: string
           nullable: true
-          enum: [issuer, acquirer, target, customer, supplier, other, null]
+          enum: [issuer, acquirer, target, seller, customer, supplier, other, null]
           description: >-
-            The reporting company's side of the event: `acquirer` or `target`
-            in a deal, `customer` or `supplier` in a contract, `issuer` for
-            its own securities and corporate actions. `null` when not
-            established.
+            The reporting company's side of the event: `acquirer`, `target` or
+            `seller` in a deal (`seller` when it sells a business, assets or a
+            stake of its own, since 2026-11-16), `customer` or `supplier` in a
+            contract, `issuer` for its own securities and corporate actions.
+            `null` when not established.
           example: acquirer
         counterparty:
           type: string
           nullable: true
           description: >-
             The other party, as named in the document: the target when `role`
-            is `acquirer`, the buyer when it is `target`, the customer or
-            supplier of a contract. A copy of the `counterparty` fact; `null`
+            is `acquirer`, the buyer when it is `target` or `seller`, the
+            customer or supplier of a contract. A copy of the `counterparty` fact; `null`
             when there is none or the name was not found in the text.
           example: "Bluevine Inc."
         facts:
@@ -4304,7 +4489,11 @@ components:
             Other events the same document reports, each with its own type and
             facts — typically a dividend, a buyback or a guidance change
             inside an earnings release. `event_type=` matches these too. Empty
-            when the document reports one event.
+            when the document reports one event. Since 2026-11-16 an entry may
+            repeat `type` for one more PART of the same event: each further
+            note or loan tranche (`debt_financing`), offering (`offering`) or
+            executive (`exec_change`) of the document is its own entry with
+            its own facts, the first part being the event itself.
       example:
         type: m_and_a
         stage: definitive
@@ -4377,7 +4566,10 @@ components:
             normalized value instead: `action` is one of `appointed`,
             `elected`, `resigned`, `retired`, `terminated`, `interim`,
             `promoted`; `consideration` `cash`, `stock`, `mixed`; `direction`
-            `raise`, `lower`, `reaffirm`, `withdraw`, `initiate`; `frequency`
+            `raise`, `lower`, `reaffirm`, `withdraw`, `initiate`, `narrow` (the
+            company calls the range narrowed and neither raised nor lowered;
+            its midpoint may still move, so compare `new_value` with
+            `prior_value`); `frequency`
             `quarterly`, `monthly`, `semi-annual`, `annual`, `one-time`;
             dividend `kind` `regular`, `special`, `initiation`, `increase`,
             `cut`, `suspension`; listing `kind` `deficiency`,
@@ -4441,11 +4633,12 @@ components:
           type: string
           enum: [buy, sell, other]
           description: >-
-            Signal label from the transaction code: `buy` (P, open-market
-            purchase), `sell` (S, open-market sale), `other` for everything
-            else — including D (sale to the issuer: a buyback/redemption, not
-            an open-market disposition). Use `transaction_code` for your own
-            mapping.
+            `buy` means purchase (P), `sell` means sale (S). Both codes
+            cover open-market and private transactions. `other` includes
+            sales to the issuer (D). Use `transaction_code` for your own
+            mapping. A purchase receives no extra relevance point if any
+            tranche contributing to its value is identified as a placement,
+            offering allocation or private purchase.
         transaction_code:
           type: string
           description: Raw SEC Form 4 transaction code (`P`, `S`, `D`, …).
@@ -4556,6 +4749,8 @@ components:
             our price check, so the arithmetic is not trusted), `no_lines` (we
             do not hold the rest of the filing). `null` when `decision` is
             `null`, and for an `unknown` sale with no reason recorded.
+            This includes private transfers for promissory notes when
+            the filing leaves discretion unclear.
           example: "open_market"
 
     NewsPagination:
@@ -4583,12 +4778,17 @@ components:
             The cryptocurrency with this symbol trades as BTC-USD — request
             BTC-USD for coin news.
           description: >-
-            Crypto-collider hint, set only when `symbol` named a string a
-            stock/ETF owns while an active cryptocurrency answers to the same
-            base (crypto is addressed as `<SYM>-USD`, so `BTC` is the Grayscale
-            ETF and `BTC-USD` the coin). One sentence naming the coin ticker to
-            request; `null` for every other query. The page itself still serves
-            the equity's feed — the string keeps its equity meaning.
+            Human-readable explanation of how `symbol` was read. Only
+            `/api/news/` sets it, in four cases. (1) A stock or ETF owns the
+            string while an active cryptocurrency answers to the same base
+            (crypto is addressed as `<SYM>-USD`, so `BTC` is the Grayscale ETF
+            and `BTC-USD` the coin): the page still serves the equity's feed,
+            the note names the coin ticker. (2) A share class was typed in
+            another form: `BRK.B` is served as `BRK-B`, the spelling you will
+            see in article tags. (3) The page is empty because we list no such
+            ticker. (4) A verified US listing contributes company news to a
+            local ticker feed. See `listing_matches` for the individual matches.
+            `null` for every other query.
 
     Symbol:
       type: object
@@ -5103,12 +5303,16 @@ components:
           type: string
           nullable: true
           description: >-
-            Set when another filing reported the same block (the direct holder
+            Set when other filings reported the same lots (the direct holder
             and each affiliated beneficial owner file their own Form 4 for one
-            trade): the `news_uid` of the event that carries the block in
-            `summary`, `series`, `series_weekly` and `chart_events`. This row
-            stays in `events` as the real filing it is. `null` on every event
-            that counts.
+            trade): the `news_uid` of a counted event that carries them in
+            `summary`, `series`, `series_weekly` and `chart_events`. When this
+            row's lots sit in more than one counted event, it is the event
+            with this row's largest lot, so its shares and value can differ
+            from this row's. A direct holder is the copy when an indirect
+            report carries its lot together with others. This row stays in
+            `events` as the real filing it is. `null` on every event that
+            counts.
           example: null
 
     Error:
@@ -5130,6 +5334,9 @@ components:
             straight off the endpoint's own schema — plus `docs`, a link to the
             developer reference. Individual entries in `extra.fields` may carry
             a did-you-mean hint in their `msg`.
+            A 404 from `/api/stories/{story_id}/materials/` carries `reason`
+            (`not_a_story`, `merged` or `not_found`), plus `article_uid` or
+            `redirect_to`, the id to open next.
 
     Coverage:
       type: object
